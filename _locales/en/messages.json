@@ -1,0 +1,8 @@
+{
+  "extName": {
+    "message": "Reveal Delivery Fee for Uber Eats (TW)"
+  },
+  "extDescription": {
+    "message": "Reveals the original delivery fee Uber Eats hides behind its \"$0 外送費\" promo badge."
+  }
+}
