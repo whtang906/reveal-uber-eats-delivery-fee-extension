@@ -3,6 +3,6 @@
     "message": "揭露 Uber Eats 隱藏外送費"
   },
   "extDescription": {
-    "message": "在商家卡片的「$0 外送費」促銷文案旁，顯示被 Uber Eats 隱藏的原始外送費。"
+    "message": "在商家卡片的「$0 外送費」促銷文案旁，顯示被 Uber Eats 隱藏的原始外送費，並可一鍵切換依外送費排序商家。"
   }
 }

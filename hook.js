@@ -25,6 +25,7 @@
     responses: 0,
     storesScanned: 0,
     feesKnown: 0,
+    sortFeesKnown: 0,
     patchPasses: 0,
     linksSeen: 0,
     cardsWithFeeData: 0,
@@ -38,11 +39,39 @@
     feeMissSamples: [], // first 5 unmatched links
     feelessSamples: [], // first 3 fee-matched cards that had no anchor element
     recentLogs: [],
+    // fee-sort toggle
+    buttonMounted: false,
+    sortPasses: 0,
+    lastSortMoved: 0,
+    sortMovedTotal: 0,
+    restores: 0,
+    uberControlOffs: 0,
+    barMisses: 0,
   };
   let patchTimer = null;
+  let sortTimer = null;
   let warnedNoResponse = false;
   let warnedNoFees = false;
   let warnedNoBadge = false;
+  let warnedNoSortFees = false;
+
+  /* ---------------- fee-sort module: state ---------------- */
+
+  const SORT_BTN_CLASS = 'uef-sort-toggle';
+  const SORT_GRID_MIN = 4; // a container holding >= this many store cards is sortable
+  const SORT_BTN_BASE_CSS = 'display:inline-flex;align-items:center;gap:6px;cursor:pointer;';
+
+  const sortState = {
+    on: false,
+    mounted: false,
+    button: null,
+    barGroup: null,
+    grids: new Map(), // grid container -> original card order (Element[])
+  };
+  // store id (URL id or storeUuid) -> numeric delivery fee, latest value wins.
+  // Covers ALL stores (Uber One hidden fee + regular FARE badge) - unlike
+  // feeByStoreId, which stays membership-only for the reveal feature.
+  const sortFeeByStoreId = new Map();
 
   const log = (msg, warn) => {
     const line = '[UEFEE hook] ' + msg;
@@ -58,6 +87,7 @@
       de.setAttribute('data-uefee-hook', '1');
       de.setAttribute('data-uefee-fees', String(feeByStoreId.size));
       de.setAttribute('data-uefee-patched', String(diag.patchedTotal));
+      de.setAttribute('data-uefee-sort', sortState.mounted ? (sortState.on ? 'on' : 'off') : 'none');
     } catch (e) { /* ignore */ }
   }
 
@@ -69,7 +99,8 @@
     diag.responses++;
     const sizeBefore = feeByStoreId.size;
     let scanned = 0;
-    let withFees = 0;
+    let withRevealFees = 0;
+    let withSortFees = 0;
     try {
       const seen = new Set();
       (function walk(node) {
@@ -83,7 +114,9 @@
         // so match on shape rather than a fixed path.
         if (typeof node.storeUuid === 'string' && Array.isArray(node.meta)) {
           scanned++;
-          if (collectStore(node)) withFees++;
+          const r = collectStore(node);
+          if (r.reveal) withRevealFees++;
+          if (r.sort) withSortFees++;
         }
         for (const k in node) walk(node[k]);
       })(json);
@@ -93,31 +126,48 @@
     const added = feeByStoreId.size - sizeBefore;
     diag.storesScanned += scanned;
     diag.feesKnown = feeByStoreId.size;
+    diag.sortFeesKnown = sortFeeByStoreId.size;
     setDocState();
     log(
       'captured feed response #' + diag.responses + ': scanned ' + scanned + ' stores, ' +
-      withFees + ' with fees, ' + added + ' new (known total: ' + feeByStoreId.size + ')'
+      withRevealFees + ' member fees, ' + withSortFees + ' sortable, ' + added +
+      ' new (reveal fees: ' + feeByStoreId.size + ', sortable: ' + sortFeeByStoreId.size + ')'
     );
     if (feeByStoreId.size === 0 && !warnedNoFees) {
       warnedNoFees = true;
       log('no Uber One $0-fee badges found in the responses. This is expected when NOT logged in with Uber One; if you ARE a member, please report.', true);
     }
+    if (sortFeeByStoreId.size === 0 && !warnedNoSortFees) {
+      warnedNoSortFees = true;
+      log('no delivery fees at all (member or regular) in the responses - the fee-sort button stays hidden.', true);
+    }
     schedulePatch();
+    scheduleSortPass();
     if (added > 0) setTimeout(warnNothingPatched, 2500);
   }
 
-  // Only Uber One stores matter: their fee badge says "$0 外送費" while the real
-  // fee hides in badgeDataWithFallback.membership.originalDeliveryFee.
-  // Regular stores (FARE badge, e.g. "45TWD 費用") already display the real fee -> skip.
+  // Fee sources, two kinds of store:
+  // - Uber One stores: the real fee hides in
+  //   badgeDataWithFallback.membership.originalDeliveryFee -> reveal + sort
+  // - Regular stores (FARE badge, e.g. "45TWD 費用") already display the real
+  //   fee in badgeData.fare.deliveryFee -> sort only, never revealed
   function collectStore(store) {
-    let fee = null;
+    let revealFee = null;
+    let sortFee = null;
     for (const meta of store.meta) {
-      const membership = meta && meta.badgeDataWithFallback && meta.badgeDataWithFallback.membership;
+      if (!meta) continue;
+      const bdf = meta.badgeDataWithFallback;
+      const membership = bdf && bdf.membership;
       if (membership && typeof membership.originalDeliveryFee === 'string' && membership.originalDeliveryFee) {
-        fee = membership.originalDeliveryFee;
+        revealFee = membership.originalDeliveryFee;
+        sortFee = membership.originalDeliveryFee; // the hidden fee is the real fee
+      } else {
+        const fare = meta.badgeData && meta.badgeData.fare;
+        if (fare && typeof fare.deliveryFee === 'string' && fare.deliveryFee && sortFee === null) {
+          sortFee = fare.deliveryFee;
+        }
       }
     }
-    if (!fee) return false;
 
     const ids = [store.storeUuid];
     const urlMatch = typeof store.actionUrl === 'string'
@@ -125,22 +175,41 @@
       : null;
     if (urlMatch) ids.push(urlMatch[1]);
 
+    const out = { reveal: false, sort: false };
+    const num = parseFeeNum(sortFee);
+    if (num !== null) {
+      // latest value wins (fees are live: surge/refresh can change them)
+      for (const id of ids) sortFeeByStoreId.set(id, num);
+      out.sort = true;
+    }
+    if (!revealFee) return out;
+
     // exact-match title fallback (only unambiguous titles)
     const title = store.title && typeof store.title.text === 'string'
       ? store.title.text.trim()
       : null;
     if (title) {
       if (feeByTitle.has(title)) {
-        if (feeByTitle.get(title) !== fee) feeByTitle.set(title, null);
+        if (feeByTitle.get(title) !== revealFee) feeByTitle.set(title, null);
       } else {
-        feeByTitle.set(title, fee);
+        feeByTitle.set(title, revealFee);
       }
     }
 
     for (const id of ids) {
-      if (!feeByStoreId.has(id)) feeByStoreId.set(id, fee);
+      if (!feeByStoreId.has(id)) feeByStoreId.set(id, revealFee);
     }
-    return true;
+    out.reveal = true;
+    return out;
+  }
+
+  // "$10" / "10TWD 費用" -> 10; null when no digits are found.
+  function parseFeeNum(fee) {
+    if (typeof fee !== 'string') return null;
+    const m = fee.match(/\d[\d.,]*/);
+    if (!m) return null;
+    const n = parseFloat(m[0].replace(/,/g, ''));
+    return isFinite(n) ? n : null;
   }
 
   /* ---------------- network hooks ---------------- */
@@ -172,6 +241,7 @@
   const origSend = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.send = function () {
     if (this.__ueFeeUrl && API_RE.test(String(this.__ueFeeUrl))) {
+      instrumentXhrSort(this);
       this.addEventListener('load', function () {
         try {
           let json = null;
@@ -188,6 +258,122 @@
   };
   diag.xhrHooked = true;
   log('fetch/XHR hooks installed (fetch:' + diag.fetchHooked + ', xhr:' + diag.xhrHooked + ')');
+
+  /* ---------------- fee-sort: in-flight response sorting ---------------- */
+
+  function sortActive() {
+    return sortState.on && sortState.mounted;
+  }
+
+  // Shadow the instance's responseText/response accessors so the page reads
+  // feed items already in fee order - React then renders them that way, so
+  // its virtual DOM never disagrees with the real one. Applied lazily on
+  // first read, only while the toggle is on; otherwise a clean passthrough.
+  const XHR_DESCS = (function () {
+    try { return Object.getOwnPropertyDescriptors(XMLHttpRequest.prototype); }
+    catch (e) { return null; }
+  })();
+
+  function instrumentXhrSort(xhr) {
+    if (!XHR_DESCS || xhr.__uefeeSort) return;
+    xhr.__uefeeSort = true;
+    let text = null; // sorted JSON string; stays null on passthrough
+    let obj = null;
+    let done = false;
+    const ensure = () => {
+      if (done) return;
+      done = true;
+      try {
+        const src = xhr.responseType === 'json'
+          ? XHR_DESCS.response.get.call(xhr)
+          : JSON.parse(XHR_DESCS.responseText.get.call(xhr));
+        if (src && sortFeedItemsInPlace(src)) {
+          obj = src;
+          text = JSON.stringify(src);
+        }
+      } catch (e) { /* passthrough */ }
+    };
+    const active = () => xhr.readyState === 4 && sortActive();
+    Object.defineProperty(xhr, 'responseText', {
+      configurable: true,
+      get() {
+        if (!active()) return XHR_DESCS.responseText.get.call(xhr);
+        ensure();
+        return text === null ? XHR_DESCS.responseText.get.call(xhr) : text;
+      },
+    });
+    Object.defineProperty(xhr, 'response', {
+      configurable: true,
+      get() {
+        const orig = XHR_DESCS.response.get.call(xhr);
+        if (!active()) return orig;
+        if (xhr.responseType === 'json') { ensure(); return obj || orig; }
+        if (xhr.responseType === '' || xhr.responseType === 'text') { ensure(); return text === null ? orig : text; }
+        return orig;
+      },
+    });
+  }
+
+  function feeFromStore(store) {
+    let fee = null;
+    for (const meta of store.meta || []) {
+      if (!meta) continue;
+      const bdf = meta.badgeDataWithFallback;
+      const membership = bdf && bdf.membership;
+      if (membership && typeof membership.originalDeliveryFee === 'string' && membership.originalDeliveryFee) {
+        return membership.originalDeliveryFee;
+      }
+      const fare = meta.badgeData && meta.badgeData.fare;
+      if (fare && typeof fare.deliveryFee === 'string' && fare.deliveryFee && fee === null) {
+        fee = fare.deliveryFee;
+      }
+    }
+    return fee;
+  }
+
+  // Find the flat feedItems array (data.feedItems) without assuming a fixed
+  // path. Home-feed carousel responses carry feedItems too, but theirs hold
+  // sections, not stores - the store redistribution below is a no-op there,
+  // which is exactly the guard we want.
+  function findFeedItems(node, depth) {
+    if (!node || typeof node !== 'object' || depth > 5) return null;
+    if (Array.isArray(node.feedItems)) return node.feedItems;
+    for (const k in node) {
+      const r = findFeedItems(node[k], depth + 1);
+      if (r) return r;
+    }
+    return null;
+  }
+
+  // Stable sort of the store items among their own slots: non-store items
+  // (banners/ads) keep their indices, unknown-fee stores sink to the end.
+  function sortFeedItemsInPlace(json) {
+    const arr = findFeedItems(json, 0);
+    if (!arr || arr.length < 2) return false;
+    const slots = [];
+    for (let i = 0; i < arr.length; i++) {
+      const it = arr[i];
+      if (it && typeof it === 'object' && it.store && it.store.meta) slots.push(i);
+    }
+    if (slots.length < 2) return false;
+    const keyed = slots.map((slot, k) => ({
+      slot: slot,
+      k: k,
+      num: parseFeeNum(feeFromStore(arr[slot].store)),
+    }));
+    keyed.sort((a, b) => {
+      const fa = a.num === null ? Infinity : a.num;
+      const fb = b.num === null ? Infinity : b.num;
+      return fa !== fb ? fa - fb : a.k - b.k;
+    });
+    const stores = keyed.map((e) => arr[e.slot]);
+    let changed = false;
+    slots.forEach((slot, j) => {
+      if (arr[slot] !== stores[j]) changed = true;
+      arr[slot] = stores[j];
+    });
+    return changed;
+  }
 
   // If no API response was captured on a feed-like page (store cards present),
   // the hook likely arrived after the initial getFeedV1 (cold-start race).
@@ -216,6 +402,7 @@
   }
 
   function patchAll() {
+    ensureSortButton();
     const links = document.querySelectorAll('a[href*="/store/"]');
     diag.patchPasses++;
     let withFee = 0;
@@ -452,9 +639,261 @@
     return span;
   }
 
+  /* ---------------- fee-sort: DOM reordering ---------------- */
+
+  function cardSortFee(card) {
+    for (const l of card.querySelectorAll('a[href*="/store/"]')) {
+      const id = storeIdFromHref(l.getAttribute('href') || '');
+      if (id && sortFeeByStoreId.has(id)) return sortFeeByStoreId.get(id);
+    }
+    return null;
+  }
+
+  function directCards(container) {
+    const out = [];
+    for (const el of container.children) {
+      if (el.classList && el.classList.contains(SORT_BTN_CLASS)) continue;
+      if (el.querySelector && el.querySelector('a[href*="/store/"]')) out.push(el);
+    }
+    return out;
+  }
+
+  function gridContainerFor(link) {
+    let el = link;
+    for (let i = 0; i < 10; i++) {
+      const p = el.parentElement;
+      if (!p) return null;
+      if (p.querySelectorAll('a[href*="/store/"]').length >= SORT_GRID_MIN) return p;
+      el = p;
+    }
+    return null;
+  }
+
+  // Sortable grids: containers holding several store cards. Horizontal rails
+  // (overflow-x scrollers) are excluded - only the main grid is sorted.
+  function gridContainers() {
+    const seen = new Set();
+    const out = [];
+    for (const link of document.querySelectorAll('a[href*="/store/"]')) {
+      const c = gridContainerFor(link);
+      if (!c || seen.has(c)) continue;
+      seen.add(c);
+      if (directCards(c).length < SORT_GRID_MIN) continue;
+      const ox = getComputedStyle(c).overflowX;
+      if (ox === 'auto' || ox === 'scroll') continue;
+      out.push(c);
+    }
+    return out;
+  }
+
+  // Move cards into the order of `cards` while keeping every non-card node
+  // (section headers, banners) and every card slot exactly where it was: a
+  // comment marker is placed before each current card, cards are re-inserted
+  // before their slot marker, then the markers are removed.
+  function placeCards(container, cards) {
+    const current = directCards(container);
+    if (current.length !== cards.length) return false;
+    const marks = current.map((c) => container.insertBefore(document.createComment('uefee-slot'), c));
+    cards.forEach((card, i) => container.insertBefore(card, marks[i]));
+    for (const m of marks) if (m.parentNode) m.parentNode.removeChild(m);
+    return true;
+  }
+
+  function ensureSnapshot(container) {
+    if (!sortState.grids.has(container)) sortState.grids.set(container, directCards(container));
+  }
+
+  function sortPass() {
+    diag.sortPasses++;
+    if (!sortActive()) return 0;
+    let moved = 0;
+    for (const c of gridContainers()) {
+      ensureSnapshot(c);
+      const cur = directCards(c);
+      if (cur.length < SORT_GRID_MIN) continue;
+      const feeOf = new Map();
+      const idxOf = new Map();
+      cur.forEach((el, i) => { feeOf.set(el, cardSortFee(el)); idxOf.set(el, i); });
+      const target = cur.slice().sort((a, b) => {
+        const fa = feeOf.get(a) === null ? Infinity : feeOf.get(a);
+        const fb = feeOf.get(b) === null ? Infinity : feeOf.get(b);
+        return fa !== fb ? fa - fb : idxOf.get(a) - idxOf.get(b);
+      });
+      let sorted = true;
+      for (let i = 0; i < target.length; i++) if (target[i] !== cur[i]) { sorted = false; break; }
+      if (sorted) continue; // idempotent: our own moves don't re-trigger anything
+      if (placeCards(c, target)) moved += target.length;
+    }
+    diag.lastSortMoved = moved;
+    diag.sortMovedTotal += moved;
+    if (moved > 0) log('fee sort pass: ordered ' + moved + ' card(s) by delivery fee');
+    return moved;
+  }
+
+  // Cheap restore (by design): cards that existed before the first sort go
+  // back to their exact remembered slots; cards that first appeared while
+  // sorted keep their current relative order at the end. A full React
+  // re-render wipes the remembered order - whatever Uber rendered last
+  // becomes the baseline.
+  function restoreGrids() {
+    for (const entry of Array.from(sortState.grids)) {
+      const c = entry[0];
+      const snap = entry[1];
+      if (!c.isConnected) { sortState.grids.delete(c); continue; }
+      const live = snap.filter((el) => el.isConnected);
+      if (!live.length) { sortState.grids.delete(c); continue; }
+      const cur = directCards(c);
+      const late = cur.filter((el) => snap.indexOf(el) === -1);
+      const target = live.concat(late);
+      if (target.length === cur.length && placeCards(c, target)) diag.restores++;
+    }
+    sortState.grids.clear();
+  }
+
+  function setSort(on) {
+    if (sortState.on === on) return;
+    sortState.on = on;
+    updateSortButton();
+    setDocState();
+    if (on) {
+      log('fee sort ON (cheapest first)');
+      scheduleSortPass();
+    } else {
+      restoreGrids();
+      log('fee sort OFF - restore passes so far: ' + diag.restores);
+    }
+  }
+
+  function scheduleSortPass() {
+    if (sortTimer !== null) return;
+    sortTimer = setTimeout(function () {
+      sortTimer = null;
+      try { sortPass(); } catch (e) { log('sort pass error: ' + e, true); }
+    }, 250);
+  }
+
+  /* ---------------- fee-sort: toggle button ---------------- */
+
+  function isZh() {
+    return (document.documentElement.lang || 'zh').toLowerCase().indexOf('zh') === 0;
+  }
+
+  function commonAncestor(a, b) {
+    for (let x = a; x; x = x.parentElement) if (x.contains(b)) return x;
+    return null;
+  }
+
+  // The sort/filter pill bar: buttons labeled 排序/Sort or 篩選/Filters.
+  // Text-based rather than class-based so Uber's hashed CSS-module class
+  // churn cannot break it.
+  function findBar() {
+    let sortPill = null;
+    let filterPill = null;
+    for (const b of document.querySelectorAll('button')) {
+      if (!b.isConnected || !b.getClientRects().length) continue;
+      const label = ((b.getAttribute('aria-label') || '') + ' ' + (b.textContent || '')).trim().replace(/\s+/g, ' ');
+      if (!label || label.length > 32) continue;
+      if (!sortPill && (/^排序/.test(label) || /^sort\b/i.test(label))) { sortPill = b; continue; }
+      if (!filterPill && (/^篩選/.test(label) || /^filters?\b/i.test(label))) filterPill = b;
+    }
+    const pills = [sortPill, filterPill].filter(Boolean);
+    if (!pills.length) return null;
+    if (pills.length === 2) {
+      pills.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
+    }
+    const group = pills.length === 2
+      ? (commonAncestor(pills[0], pills[1]) || pills[0].parentElement)
+      : pills[0].parentElement;
+    return { pills: pills, group: group, styleSource: sortPill || filterPill };
+  }
+
+  function buildSortGlyph() {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('width', '12');
+    svg.setAttribute('height', '12');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('fill', 'currentColor');
+    svg.setAttribute('aria-hidden', 'true');
+    const up = document.createElementNS(ns, 'path');
+    up.setAttribute('d', 'M8 1 13 7H3z');
+    const down = document.createElementNS(ns, 'path');
+    down.setAttribute('d', 'M8 15 3 9h10z');
+    svg.appendChild(up);
+    svg.appendChild(down);
+    return svg;
+  }
+
+  function updateSortButton() {
+    const b = sortState.button;
+    if (!b) return;
+    b.setAttribute('aria-pressed', String(sortState.on));
+    b.style.cssText = sortState.on
+      ? SORT_BTN_BASE_CSS + 'background:#000;color:#fff;border-color:#000;'
+      : SORT_BTN_BASE_CSS;
+  }
+
+  // Using any of Uber's own sort/filter controls yields: our toggle turns
+  // off (visually un-pressed) and the remembered order is restored.
+  function onUberControlClick(e) {
+    const t = e.target;
+    if (!(t && t.closest)) return;
+    if (t.closest('.' + SORT_BTN_CLASS)) return;
+    if (!t.closest('button')) return;
+    if (sortState.on) {
+      diag.uberControlOffs++;
+      setSort(false);
+      log("Uber's own sort/filter used - fee sort turned off");
+    }
+  }
+
+  // Mount the toggle as the last pill of the sort/filter bar. Stays hidden
+  // (counted in diag.barMisses) when the bar is absent or no fees are known.
+  function ensureSortButton() {
+    if (sortState.button && sortState.button.isConnected) return;
+    sortState.button = null;
+    sortState.barGroup = null;
+    sortState.mounted = false;
+    if (sortFeeByStoreId.size === 0) return;
+    const bar = findBar();
+    if (!bar) {
+      diag.barMisses++;
+      if (diag.barMisses === 40) {
+        log('sort/filter bar not found after ' + diag.barMisses + ' attempts - fee-sort button stays hidden (expected on non-grid pages)', true);
+      }
+      return;
+    }
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = (bar.styleSource && bar.styleSource.className ? bar.styleSource.className + ' ' : '') + SORT_BTN_CLASS;
+    btn.dataset.uefee = 'sort';
+    const zh = isZh();
+    btn.title = zh ? '依外送費排序（低到高）' : 'Sort by delivery fee (low to high)';
+    btn.setAttribute('aria-label', btn.title);
+    btn.appendChild(buildSortGlyph());
+    btn.appendChild(document.createTextNode(zh ? '外送費' : 'Delivery fee'));
+    btn.addEventListener('click', (e) => { e.stopPropagation(); setSort(!sortState.on); });
+    const last = bar.pills[bar.pills.length - 1];
+    last.parentNode.insertBefore(btn, last.nextSibling); // last pill in the group
+    bar.group.addEventListener('click', onUberControlClick, true);
+    sortState.button = btn;
+    sortState.barGroup = bar.group;
+    sortState.mounted = true;
+    diag.buttonMounted = true;
+    updateSortButton();
+    setDocState();
+    log('fee-sort toggle mounted next to the sort/filter bar');
+    if (sortState.on) scheduleSortPass(); // toggle state survives SPA navigation
+  }
+
+
+
   /* ---------------- keep up with SPA re-renders / infinite scroll ---------------- */
 
-  const observer = new MutationObserver(schedulePatch);
+  const observer = new MutationObserver(function () {
+    schedulePatch();
+    scheduleSortPass();
+  });
   try {
     // documentElement may not exist yet at document_start; document always does.
     observer.observe(document.documentElement || document, { childList: true, subtree: true });
@@ -464,16 +903,21 @@
     }, { once: true });
   }
   schedulePatch();
+  scheduleSortPass();
   setDocState();
 
   // Debug/verification helpers (safe to call from DevTools console)
   window.__UEFEE_DEBUG__ = {
     fees: feeByStoreId,
     titles: feeByTitle,
+    sortFees: sortFeeByStoreId,
     get responses() { return diag.responses; },
+    get sortOn() { return sortState.on; },
     feed: handleFeedResponse,
     patchNow: patchAll,
+    sortNow: sortPass,
+    sortToggle: function () { setSort(!sortState.on); return sortState.on; },
     diag: function () { return JSON.parse(JSON.stringify(diag)); },
   };
-  log('ready. Verify with window.__UEFEE_DEBUG__.diag() in the console.');
+  log('ready. Verify with window.__UEFEE_DEBUG__.diag(); fee-sort: __UEFEE_DEBUG__.sortToggle() / .sortFees.');
 })();
