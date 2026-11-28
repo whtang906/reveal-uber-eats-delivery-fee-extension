@@ -681,6 +681,9 @@
       if (directCards(c).length < SORT_GRID_MIN) continue;
       const ox = getComputedStyle(c).overflowX;
       if (ox === 'auto' || ox === 'scroll') continue;
+      // rails/carousels never sort (live feed pages mix carousels with the
+      // flat 所有商店 grid; verified carousel testids: *-desktop-carousel)
+      if (c.closest('[data-testid*="carousel"]')) continue;
       out.push(c);
     }
     return out;
@@ -783,10 +786,20 @@
     return null;
   }
 
-  // The sort/filter pill bar: buttons labeled 排序/Sort or 篩選/Filters.
-  // Text-based rather than class-based so Uber's hashed CSS-module class
-  // churn cannot break it.
+  // The sort/filter pill bar. Preferred path (stable, verified on the live
+  // site): Base Web marks it as a button-group with a sort/filter aria-label
+  // (zh-TW: 排序與篩選). Fallback: a scan for buttons labeled 排序/Sort or
+  // 篩選/Filters - never hashed class names, which churn between loads.
   function findBar() {
+    const groups = Array.from(document.querySelectorAll('[data-baseweb="button-group"]'))
+      .filter((g) => g.isConnected && g.getClientRects().length);
+    const marked = groups.find((g) => /排序|篩選|sort|filter/i.test(g.getAttribute('aria-label') || ''));
+    const group = marked || (groups.length === 1 ? groups[0] : null);
+    if (group) {
+      const btns = Array.from(group.querySelectorAll('button'))
+        .filter((b) => b.isConnected && b.getClientRects().length);
+      if (btns.length) return { pills: btns, group: group, styleSource: btns[btns.length - 1] };
+    }
     let sortPill = null;
     let filterPill = null;
     for (const b of document.querySelectorAll('button')) {
@@ -801,10 +814,10 @@
     if (pills.length === 2) {
       pills.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
     }
-    const group = pills.length === 2
+    const g2 = pills.length === 2
       ? (commonAncestor(pills[0], pills[1]) || pills[0].parentElement)
       : pills[0].parentElement;
-    return { pills: pills, group: group, styleSource: sortPill || filterPill };
+    return { pills: pills, group: g2, styleSource: sortPill || filterPill };
   }
 
   function buildSortGlyph() {
@@ -871,7 +884,10 @@
     btn.title = zh ? '依外送費排序（低到高）' : 'Sort by delivery fee (low to high)';
     btn.setAttribute('aria-label', btn.title);
     btn.appendChild(buildSortGlyph());
-    btn.appendChild(document.createTextNode(zh ? '外送費' : 'Delivery fee'));
+    // 依外送費, not plain 外送費: the live /tw/feed bar already contains an
+    // 外送費 *filter* pill (fee-threshold checkboxes), so the sort toggle
+    // must read unambiguously.
+    btn.appendChild(document.createTextNode(zh ? '依外送費' : 'By delivery fee'));
     btn.addEventListener('click', (e) => { e.stopPropagation(); setSort(!sortState.on); });
     const last = bar.pills[bar.pills.length - 1];
     last.parentNode.insertBefore(btn, last.nextSibling); // last pill in the group

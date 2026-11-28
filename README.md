@@ -55,7 +55,9 @@ The `__UEFEE__` guard at the top of `hook.js` makes multiple injections harmless
 
 ## Fee-sort toggle (v1.4.0)
 
-An Uber-style pill button —「外送費」/ "Delivery fee" with a sort glyph, mounted as the **last pill** of the sort/filter bar on search/cuisine grid pages — reorders the restaurants by their real delivery fee (the hidden fee for $0-badge cards, the FARE badge fee for regular ones). It only appears once the bar is found **and** fee data has been captured; otherwise it stays hidden (counted in `diag().barMisses`, with one console note).
+An Uber-style pill button —「依外送費」/ "By delivery fee" with a sort glyph, mounted as the **last pill** of Uber's sort/filter bar — reorders the restaurants by their real delivery fee (the hidden fee for $0-badge cards, the FARE badge fee for regular ones). It only appears once the bar is found **and** fee data has been captured; otherwise it stays hidden (counted in `diag().barMisses`, with one console note).
+
+Bar detection prefers the stable, live-verified marker — Base Web's `div[data-baseweb="button-group"]` with a sort/filter `aria-label` (zh-TW:「排序與篩選」) — and falls back to scanning for buttons labeled 排序/Sort or 篩選/Filters. Hashed CSS-module class names are never relied on (they churn between loads). Logged out, the bar exists **only on `/tw/feed`** (search/category/city pages render none — the strings sit unused in the i18n blob); logged-in layouts are pending verification.
 
 Behavior:
 
@@ -65,19 +67,19 @@ Behavior:
   - **DOM reordering**: rendered cards are re-slotted with comment-node markers so every non-card node and card position stays put. The pass is idempotent — an already-sorted grid is left untouched, so the `MutationObserver` pipeline never chases its own mutations. It re-applies after SPA re-renders, infinite scroll (new pages interleave into the merged order), and fee updates.
 - **Cheap restore on toggle-off** — cards that existed before the first sort return to their exact remembered slots; cards that first appeared while sorted keep their current relative order at the end. No re-fetch is forced. After a full re-render (e.g. changing Uber's own sort), the remembered order is gone — whatever Uber rendered last becomes the baseline.
 - **Lifecycle** — the toggle state is in-memory: it survives SPA navigation within the tab (new grid pages re-sort) and resets on a full page reload. Using any of Uber's own sort/filter controls turns the fee sort **off** and visually un-presses the button.
-- The button clones the adjacent Uber pill's classes at runtime (hashed CSS-module classes are read, never hardcoded), adds a `uef-sort-toggle` marker class, and mimics Uber's selected-pill look (dark fill) when active. Label follows the page language via `<html lang>`.
+- The button clones the adjacent Uber pill's classes at runtime (hashed CSS-module classes are read, never hardcoded), adds a `uef-sort-toggle` marker class, and mimics Uber's selected-pill look (dark fill) when active. Label follows the page language via `<html lang>`. It reads 依外送費 ("by delivery fee"), **not** plain 外送費 — the live `/tw/feed` bar already contains an 外送費 *filter* pill (fee-threshold checkboxes), so the sort toggle must read unambiguously.
 
-Grid detection: the container nearest to the store links that holds ≥4 cards, excluding horizontal scrollers (carousels/rails), so only the main results grid is sorted — the home feed's carousels are never touched and the button never mounts there.
+Grid detection: the container nearest to the store links that holds ≥4 cards, excluding horizontal scrollers (`overflow-x: auto/scroll`) and anything inside `[data-testid*="carousel"]` — so on `/tw/feed` only the flat 所有商店 grid sorts and carousel sections are never reordered; on flat grid pages (search/category) the whole grid is sortable.
 
 ## Known edge cases
 - **The first page load right after installing/reloading the extension** may miss the initial API call (dynamic registration not in effect yet) — reload the page once. Afterwards the registration persists in the browser profile and survives browser restarts.
 - **Logged out**: most cards only show endorsements (e.g. "物超所值") and the API response contains **no** fee data, so nothing is displayed. (Logged in with Uber One, every card has fee data.)
 - Pages already loaded when the extension is installed receive a backfill injection, so later API calls (scrolling, filtering) are still captured.
 - Store/checkout pages also run the hook, but the "no feed API response" warning is never emitted there.
-- **Fee sort — home feed**: the toggle only mounts where a sort/filter bar exists (search/cuisine grid pages); the home feed's carousels are never reordered.
+- **Fee sort — page availability**: the toggle needs the sort/filter bar to mount. Live-verified while logged out: the bar exists only on `/tw/feed`; search, category, and city pages render none (sort/filter strings sit unused in the i18n blob), so the button stays hidden there. Logged-in layouts are pending verification. On `/tw/feed` the toggle sorts the flat 所有商店 grid; carousel sections are double-guarded (`overflow-x` + `[data-testid*="carousel"]`) and never reorder.
 - **Fee sort — full re-render while sorted** (e.g. changing Uber's own sort, then toggling our sort off): the remembered original order is gone, so whatever Uber rendered last becomes the restore baseline. Reload the page for a pristine order.
 - **Fee sort — feed over fetch**: Uber's feed API currently uses XHR; if it ever moves to `fetch`, the in-flight response sort stops applying and sorting falls back to the DOM pass (still correct, but new cards appear unsorted for ~250ms first).
-- **Fee sort — bar relabeled**: if Uber renames the 排序/Sort or 篩選/Filters pills, the bar can't be found and the button stays hidden (`diag().barMisses` climbs). Report the diag output.
+- **Fee sort — bar changes**: if Uber removes the `data-baseweb="button-group"` marker *and* renames the 排序/Sort or 篩選/Filters pills, the bar can't be found and the button stays hidden (`diag().barMisses` climbs). Report the diag output.
 
 ## Verification & debugging
 
@@ -108,7 +110,7 @@ Whichever line disappears tells you where the pipeline broke:
 | Captured but "0 with fees" while logged in with Uber One | No fee data in the API response → report |
 | Fees known but high "id-miss" | Card href ids don't match the fee map → report the whole line (includes href ids and fee-map key samples) |
 | Fees known but high "link fallbacks" + card samples | No badge/ETA found near the cards; fee shown inside the link instead → report the sample contents (includes the page's actual 外送費 lines) so badge matching can be fixed |
-| Sort button never appears on a search/cuisine page | Bar not found (pill labels changed?) or no fee data yet → check `diag().barMisses` and `diag().sortFeesKnown` in the diag output; report both |
+| Sort button never appears on a browse page | That page may render no sort/filter bar at all (live-verified logged out on search/category/city pages) or no fee data yet → check `diag().barMisses` and `diag().sortFeesKnown`; report both |
 | Toggle on but grid unchanged | The cards' href ids are missing from `__UEFEE_DEBUG__.sortFees` → compare the keys against the card href ids and report |
 | Toggle off but grid stays fee-sorted | A full re-render wiped the remembered order (documented edge case) → reload the page |
 
@@ -134,6 +136,7 @@ Quick check without DevTools: the `<html>` tag carries `data-uefee-bridge`, `dat
 - The extension name and description are localized through Chrome's `_locales` i18n: English (`en`, the `default_locale` fallback) and 繁體中文 (`zh_TW`), resolved by the browser's UI language. (Chrome Web Store listings have separate per-language fields in the Developer Dashboard.)
 - Branded Chrome (137+) ignores `--load-extension` on the command line; use [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) for automated tests.
 - Verified on Chrome for Testing 155: the page CSP blocks static MAIN-world scripts (an example.com control runs fine), and the reworked pipeline (bridge → hook → capture → DOM patch) passes end to end.
+- Fee sort: a logged-out DOM survey of the live site (Playwright, 2026-11) pinned down the bar marker (`data-baseweb="button-group"` / aria-label 排序與篩選), the existing 外送費 filter pill (hence our 依外送費 label), carousel testids, and card/grid structure; the full toggle pipeline (mount → sort → yield → restore → in-flight) passes 30 end-to-end checks in a Chromium harness against a synthetic Uber-like page (`data-baseweb` markers included). Logged-in verification on the live site is the remaining step.
 
 ## Disclaimer
 
